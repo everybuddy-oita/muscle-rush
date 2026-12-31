@@ -18,14 +18,14 @@
   #bar{position:fixed;left:0;right:0;bottom:0;display:flex;justify-content:center;gap:10px;padding:14px 12px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(transparent,rgba(0,0,0,.7));z-index:3}
   #bar button{border:none;border-radius:999px;padding:10px 16px;font-size:14px;font-weight:700;background:rgba(255,255,255,.18);color:#fff;backdrop-filter:blur(6px);cursor:pointer}
   #bar button.main{background:#ffcc33;color:#222}
-  #hint{position:fixed;top:calc(14px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(0,0,0,.5);padding:8px 16px;border-radius:999px;font-size:13px;z-index:3;white-space:nowrap}
+  #hint{position:fixed;top:calc(14px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(0,0,0,.5);padding:8px 16px;border-radius:999px;font-size:13px;z-index:3;width:max-content;max-width:92vw;text-align:center;pointer-events:none}
   #err{color:#ff8080;font-size:13px;max-width:320px}
 </style>
 </head>
 <body>
 <div id="start">
   <h1>🔦 ビッグライトカメラ</h1>
-  <p>画面に映ったものをタップすると<br>光を浴びてぐんぐん大きくなります</p>
+  <p>画面に映ったものをタップすると<br>そのものだけがぐんぐん大きくなります</p>
   <button class="btn" id="go">カメラを起動</button>
   <div id="err"></div>
 </div>
@@ -39,103 +39,164 @@
 </div>
 
 <script>
-const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
-const vd=document.getElementById('vd');
-let facing='environment',stream=null;
-let target=null; // {x,y} in video coords (0-1)
-let scale=1,goal=1,flash=0,t0=0;
-const R=0.14;     // 巨大化させる範囲（画面の短辺に対する半径の割合）
-const MAX=2.6;    // 最大倍率
+const $=id=>document.getElementById(id);
+const cv=$('cv'),ctx=cv.getContext('2d'),vd=$('vd'),hint=$('hint');
+let facing='environment',stream=null,busy=false;
+let obj=null;        // 切り抜いたもの {img,white,x,y,w,h,scale,goal}（映像の座標）
+let beam=null;       // 光線 {x,y,a}
+const LIB='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
+const MODEL='https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite';
 
+function say(t,ms){hint.textContent=t;hint.hidden=false;clearTimeout(say.t);if(ms)say.t=setTimeout(()=>hint.hidden=true,ms)}
+
+// ---- 物の形を見分けるAI（スマホの中だけで動く。映像は外に送らない） ----
+let segP=null;
+function loadAI(){
+  if(!segP)segP=(async()=>{
+    const m=await import(LIB+'/vision_bundle.mjs');
+    const files=await m.FilesetResolver.forVisionTasks(LIB+'/wasm');
+    return m.InteractiveSegmenter.createFromOptions(files,{
+      baseOptions:{modelAssetPath:MODEL,delegate:'CPU'},
+      outputConfidenceMasks:true,outputCategoryMask:false});
+  })().catch(e=>{segP=null;throw e});
+  return segP;
+}
+loadAI().catch(()=>{});
+
+// ---- カメラ ----
 async function startCam(){
+  $('err').textContent='';
   try{
     if(stream)stream.getTracks().forEach(t=>t.stop());
+    obj=null;beam=null;
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
     vd.srcObject=stream;await vd.play();
-    document.getElementById('start').hidden=true;
-    document.getElementById('bar').hidden=false;
-    document.getElementById('hint').hidden=false;
+    $('start').hidden=true;$('bar').hidden=false;
+    say('AIを準備しています…');
+    try{await loadAI();if(!busy&&!obj)say('大きくしたいものをタップ！')}
+    catch(e){say('AIを読み込めませんでした。電波を確認して再読み込みしてください')}
   }catch(e){
-    document.getElementById('err').textContent='カメラを起動できませんでした。ブラウザのカメラ許可を確認するか、このページを別のブラウザで開いてください。（'+e.name+'）';
+    $('start').hidden=false;$('bar').hidden=true;
+    $('err').textContent='カメラを起動できませんでした。Safariで開いているか、カメラの許可を確認してください。（'+e.name+'）';
   }
 }
-document.getElementById('go').onclick=startCam;
-document.getElementById('flip').onclick=()=>{facing=facing==='environment'?'user':'environment';startCam()};
-document.getElementById('reset').onclick=()=>{goal=1};
-document.getElementById('shot').onclick=()=>{
-  const a=document.createElement('a');a.download='biglight.png';a.href=cv.toDataURL('image/png');a.click();
-};
+$('go').onclick=startCam;
+$('flip').onclick=()=>{if(busy)return;facing=facing==='environment'?'user':'environment';startCam()};
+$('reset').onclick=()=>{if(obj)obj.goal=1;if(!busy)say('大きくしたいものをタップ！')};
+$('shot').onclick=()=>{const a=document.createElement('a');a.download='biglight.png';a.href=cv.toDataURL('image/png');a.click()};
 
-function resize(){const d=devicePixelRatio||1;cv.width=innerWidth*d;cv.height=innerHeight*d}
+function resize(){const d=Math.min(devicePixelRatio||1,2);cv.width=innerWidth*d;cv.height=innerHeight*d}
 addEventListener('resize',resize);resize();
-
-// 画面座標 ↔ 映像の配置（cover表示）
 function layout(){
-  const vw=vd.videoWidth||16,vh=vd.videoHeight||9;
-  const s=Math.max(cv.width/vw,cv.height/vh);
-  return{s,dw:vw*s,dh:vh*s,ox:(cv.width-vw*s)/2,oy:(cv.height-vh*s)/2,vw,vh};
+  const vw=vd.videoWidth,vh=vd.videoHeight,s=Math.max(cv.width/vw,cv.height/vh);
+  return{s,vw,vh,ox:(cv.width-vw*s)/2,oy:(cv.height-vh*s)/2};
 }
-const mirror=()=>facing==='user';
+const canvasOf=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};
+const paint=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
 
-cv.addEventListener('pointerdown',e=>{
-  if(!stream)return;
-  const d=devicePixelRatio||1,L=layout();
-  let px=e.clientX*d; if(mirror())px=cv.width-px;
-  target={x:(px-L.ox)/L.dw,y:(e.clientY*d-L.oy)/L.dh};
-  scale=1;goal=MAX;flash=1;t0=performance.now();
-  document.getElementById('hint').hidden=true;
+// タップした点とつながっている部分だけを残す
+function pickPart(mask,w,h,tx,ty){
+  const n=w*h;let sum=0;for(let i=0;i<n;i++)sum+=mask[i];
+  const at=(x,y)=>mask[y*w+x];
+  let m=mask;
+  if(at(tx,ty)<.5&&sum/n>.5){m=new Float32Array(n);for(let i=0;i<n;i++)m[i]=1-mask[i]}
+  let seed=-1;const R=Math.round(Math.max(w,h)*.04);
+  search:for(let r=0;r<=R;r++)for(let y=ty-r;y<=ty+r;y++)for(let x=tx-r;x<=tx+r;x++){
+    if(Math.max(Math.abs(x-tx),Math.abs(y-ty))!==r||x<0||y<0||x>=w||y>=h)continue;
+    if(m[y*w+x]>=.5){seed=y*w+x;break search}
+  }
+  if(seed<0)return null;
+  const keep=new Uint8Array(n),st=[seed];keep[seed]=1;
+  let area=0,x0=w,y0=h,x1=0,y1=0;
+  while(st.length){
+    const i=st.pop(),x=i%w,y=(i-x)/w;area++;
+    if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+    if(x>0&&!keep[i-1]&&m[i-1]>.35){keep[i-1]=1;st.push(i-1)}
+    if(x<w-1&&!keep[i+1]&&m[i+1]>.35){keep[i+1]=1;st.push(i+1)}
+    if(y>0&&!keep[i-w]&&m[i-w]>.35){keep[i-w]=1;st.push(i-w)}
+    if(y<h-1&&!keep[i+w]&&m[i+w]>.35){keep[i+w]=1;st.push(i+w)}
+  }
+  if(area<n*.0008||area>n*.9)return null;
+  const c=canvasOf(w,h),g=c.getContext('2d'),im=g.createImageData(w,h);
+  for(let i=0;i<n;i++)if(keep[i])im.data[i*4+3]=255*Math.min(1,Math.max(0,(m[i]-.35)/.3));
+  g.putImageData(im,0,0);
+  return{c,x0,y0,x1:x1+1,y1:y1+1};
+}
+
+cv.addEventListener('pointerdown',async e=>{
+  if(!stream||busy||!vd.videoWidth)return;
+  busy=true;
+  try{
+    const L=layout(),k=cv.width/innerWidth;
+    let px=e.clientX*k;if(facing==='user')px=cv.width-px;
+    const vx=(px-L.ox)/L.s,vy=(e.clientY*k-L.oy)/L.s;
+    // タップした瞬間の1枚
+    const full=canvasOf(L.vw,L.vh);full.getContext('2d').drawImage(vd,0,0);
+    obj=null;beam={x:vx,y:vy,a:1,hold:true};
+    say('形を見分けています…');
+    const ai=await loadAI();await paint();
+    const q=Math.min(1,640/Math.max(L.vw,L.vh)),sw=Math.round(L.vw*q),sh=Math.round(L.vh*q);
+    const small=canvasOf(sw,sh);small.getContext('2d').drawImage(full,0,0,sw,sh);
+    const res=ai.segment(small,{keypoint:{x:vx/L.vw,y:vy/L.vh}});
+    const cm=res.confidenceMasks[res.confidenceMasks.length-1];
+    const mw=cm.width,mh=cm.height,data=cm.getAsFloat32Array().slice();res.close();
+    const p=pickPart(data,mw,mh,Math.min(mw-1,Math.floor(vx/L.vw*mw)),Math.min(mh-1,Math.floor(vy/L.vh*mh)));
+    if(!p){say('形を見分けられませんでした。真ん中あたりをもう一度タップ！',3500);beam.hold=false;return}
+    // 輪郭どおりに切り抜く
+    const fx=L.vw/mw,fy=L.vh/mh,x=p.x0*fx,y=p.y0*fy,w=(p.x1-p.x0)*fx,h=(p.y1-p.y0)*fy;
+    const img=canvasOf(Math.ceil(w),Math.ceil(h)),g=img.getContext('2d');
+    g.imageSmoothingQuality='high';
+    g.drawImage(p.c,p.x0,p.y0,p.x1-p.x0,p.y1-p.y0,0,0,w,h);
+    g.globalCompositeOperation='source-in';g.drawImage(full,-x,-y);
+    const white=canvasOf(img.width,img.height),wg=white.getContext('2d');
+    wg.drawImage(img,0,0);wg.globalCompositeOperation='source-in';wg.fillStyle='#fffbd0';wg.fillRect(0,0,w,h);
+    // 画面からはみ出すくらいまで大きく（1.8〜5倍）
+    const goal=Math.max(1.8,Math.min(5,cv.height*.85/(h*L.s),cv.width*1.25/(w*L.s)));
+    obj={img,white,x,y,w,h,scale:1,goal,glow:1,t:performance.now()};
+    beam.hold=false;hint.hidden=true;
+  }catch(err){
+    console.error(err);if(beam)beam.hold=false;
+    say('AIを読み込めませんでした。電波を確認して再読み込みしてください',5000);
+  }finally{busy=false}
 });
 
+let last=0;
 function draw(now){
   requestAnimationFrame(draw);
+  const dt=Math.min(50,now-last)/16.7;last=now;
   if(!vd.videoWidth)return;
   const L=layout();
   ctx.save();
-  if(mirror()){ctx.translate(cv.width,0);ctx.scale(-1,1)}
-  ctx.drawImage(vd,L.ox,L.oy,L.dw,L.dh);
-
-  scale+=(goal-scale)*0.06;
-  if(target&&scale>1.01){
-    const cx=L.ox+target.x*L.dw,cy=L.oy+target.y*L.dh;
-    const r=Math.min(cv.width,cv.height)*R;
-    const wob=1+Math.sin(now/90)*0.012*(goal>1?1:0);  // ぷるぷる感
-    const sc=scale*wob, rr=r*sc;
-    // 影
-    ctx.save();ctx.beginPath();ctx.ellipse(cx,cy+rr*0.95,rr*0.9,rr*0.18,0,0,7);
-    ctx.fillStyle='rgba(0,0,0,.35)';ctx.filter='blur(12px)';ctx.fill();ctx.restore();
-    // 拡大部分（ふちをぼかした円）
-    const off=document.createElement('canvas');off.width=off.height=Math.ceil(rr*2);
-    const o=off.getContext('2d');
-    const sr=r; // 元映像から切り出す半径
-    o.drawImage(cv,0,0,1,1); // dummy
-    o.clearRect(0,0,off.width,off.height);
-    o.drawImage(vd,(cx-sr-L.ox)/L.s,(cy-sr-L.oy)/L.s,sr*2/L.s,sr*2/L.s,0,0,rr*2,rr*2);
-    const g=o.createRadialGradient(rr,rr,rr*0.7,rr,rr,rr);
-    g.addColorStop(0,'rgba(0,0,0,1)');g.addColorStop(1,'rgba(0,0,0,0)');
-    o.globalCompositeOperation='destination-in';o.fillStyle=g;o.fillRect(0,0,rr*2,rr*2);
-    // 下側を基準に大きくなる（足元が固定されて見える）
-    ctx.drawImage(off,cx-rr,cy+r-rr*2+ (rr-r)*0.0);
-    // 光
-    const glow=ctx.createRadialGradient(cx,cy,0,cx,cy,rr*1.3);
-    const a=0.25*flash+0.06;
-    glow.addColorStop(0,`rgba(255,250,200,${a})`);glow.addColorStop(1,'rgba(255,250,200,0)');
-    ctx.fillStyle=glow;ctx.fillRect(cx-rr*1.4,cy-rr*1.4,rr*2.8,rr*2.8);
+  if(facing==='user'){ctx.translate(cv.width,0);ctx.scale(-1,1)}
+  ctx.drawImage(vd,L.ox,L.oy,L.vw*L.s,L.vh*L.s);
+  if(obj){
+    const o=obj;
+    o.scale+=(o.goal-o.scale)*(1-Math.pow(.955,dt));
+    o.glow*=Math.pow(.97,dt);
+    if(o.goal===1&&o.scale<1.02)obj=null;
+    else{
+      const moving=Math.min(1,Math.abs(o.goal-o.scale)),wob=1+Math.sin(now/60)*.015*moving;
+      const bx=L.ox+(o.x+o.w/2)*L.s,by=L.oy+(o.y+o.h)*L.s;  // 足元を固定
+      const w=o.w*L.s*o.scale/wob,h=o.h*L.s*o.scale*wob;
+      // 足元の影
+      ctx.save();ctx.translate(bx,by);ctx.scale(1,.16);
+      const sg=ctx.createRadialGradient(0,0,0,0,0,w*.6);
+      sg.addColorStop(0,'rgba(0,0,0,'+.45*Math.min(1,o.scale-1)+')');sg.addColorStop(1,'rgba(0,0,0,0)');
+      ctx.fillStyle=sg;ctx.fillRect(-w,-w,w*2,w*2);ctx.restore();
+      ctx.drawImage(o.img,bx-w/2,by-h,w,h);
+      if(o.glow>.02){ctx.globalAlpha=o.glow*.75;ctx.drawImage(o.white,bx-w/2,by-h,w,h);ctx.globalAlpha=1}
+    }
+  }
+  if(beam){
+    const cx=L.ox+beam.x*L.s,cy=L.oy+beam.y*L.s,b=cv.width/2,y=cv.height+40,r=Math.min(cv.width,cv.height)*.2;
+    ctx.globalAlpha=beam.a*.65;
+    const g=ctx.createLinearGradient(b,y,cx,cy);
+    g.addColorStop(0,'rgba(255,230,120,.95)');g.addColorStop(1,'rgba(255,255,220,.25)');
+    ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(b-20,y);ctx.lineTo(cx-r,cy);ctx.arc(cx,cy,r,Math.PI,0);ctx.lineTo(b+20,y);ctx.closePath();ctx.fill();
+    ctx.globalAlpha=1;
+    if(!beam.hold){beam.a*=Math.pow(.95,dt);if(beam.a<.02)beam=null}
   }
   ctx.restore();
-
-  // ビッグライトの光線
-  if(flash>0.02&&target){
-    const cx=(mirror()?cv.width-(L.ox+target.x*L.dw):(L.ox+target.x*L.dw)),cy=L.oy+target.y*L.dh;
-    ctx.save();ctx.globalAlpha=flash*0.7;
-    const bx=cv.width/2,by=cv.height+40;
-    const gr=ctx.createLinearGradient(bx,by,cx,cy);
-    gr.addColorStop(0,'rgba(255,230,120,.9)');gr.addColorStop(1,'rgba(255,255,220,.15)');
-    ctx.fillStyle=gr;ctx.beginPath();
-    const w=Math.min(cv.width,cv.height)*R*1.6;
-    ctx.moveTo(bx-20,by);ctx.lineTo(cx-w,cy);ctx.lineTo(cx+w,cy);ctx.lineTo(bx+20,by);ctx.closePath();ctx.fill();
-    ctx.restore();
-    flash*=0.965;
-  }
 }
 requestAnimationFrame(draw);
 </script>
